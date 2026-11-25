@@ -10,6 +10,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.spider_venom.const import DOMAIN
 from custom_components.spider_venom.sensor import _errors, _timestamp
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -49,6 +50,34 @@ async def test_entities_initial_states_and_device_registry(hass: HomeAssistant) 
     assert hass.states.get(_entity_id_by_key(hass, "sensor", "errors")).state == "E01,E02"
     assert hass.states.get(_entity_id_by_key(hass, "sensor", "probe_1_temp")).state == "145"
     assert hass.states.get(_entity_id_by_key(hass, "sensor", "probe_2_temp")).state == "180"
+    assert (
+        hass.states.get(_entity_id_by_key(hass, "sensor", "shadow_last_updated")).state
+        == "2023-11-14T22:15:23+00:00"
+    )
+
+    # Diagnostic entity categories
+    registry = er.async_get(hass)
+    for diag_key in (
+        "model",
+        "firmware_version",
+        "mac_address",
+        "rssi",
+        "ssid",
+        "bssid",
+        "update_flag",
+        "trigger_flag",
+        "errors",
+        "shadow_last_updated",
+    ):
+        reg_entry = registry.async_get(_entity_id_by_key(hass, "sensor", diag_key))
+        assert reg_entry is not None
+        assert reg_entry.entity_category is EntityCategory.DIAGNOSTIC
+
+    # Static limits should not have state_class
+    for limit_key in ("target_min", "target_max", "high_temp_limit", "low_temp_limit"):
+        state = hass.states.get(_entity_id_by_key(hass, "sensor", limit_key))
+        assert state is not None
+        assert "state_class" not in state.attributes
 
     # Binary sensors
     assert hass.states.get(_entity_id_by_key(hass, "binary_sensor", "power")).state == "on"

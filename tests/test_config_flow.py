@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from unittest.mock import patch
+
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.spider_venom.api import SpiderVenomApiError
 from custom_components.spider_venom.config_flow import _device_label, _device_thing_name
@@ -17,6 +20,8 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+
+from .conftest import MOCK_ENTRY_DATA, MOCK_THING_NAME, SAMPLE_SHADOW
 
 
 async def test_user_flow_creates_entry_without_storing_credentials(hass: HomeAssistant) -> None:
@@ -142,6 +147,34 @@ async def test_select_device_shadow_validation_error(hass: HomeAssistant) -> Non
 
     assert err_step["type"] is FlowResultType.FORM
     assert err_step["errors"] == {"base": "cannot_connect"}
+
+
+async def test_options_flow_updates_scan_interval_and_reloads(hass: HomeAssistant) -> None:
+    """Verify OptionsFlow updates scan_interval and reloads coordinator."""
+    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id=MOCK_THING_NAME)
+    entry.add_to_hass(hass)
+
+    with patch(
+        "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
+        return_value=SAMPLE_SHADOW,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.runtime_data.update_interval == timedelta(seconds=30)
+
+        opt_result = await hass.config_entries.options.async_init(entry.entry_id)
+        assert opt_result["type"] is FlowResultType.FORM
+        assert opt_result["step_id"] == "init"
+
+        saved = await hass.config_entries.options.async_configure(
+            opt_result["flow_id"],
+            {CONF_SCAN_INTERVAL: 90},
+        )
+        assert saved["type"] is FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done()
+
+        assert entry.options[CONF_SCAN_INTERVAL] == 90
+        assert entry.runtime_data.update_interval == timedelta(seconds=90)
 
 
 def test_device_helpers() -> None:
