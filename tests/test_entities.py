@@ -66,7 +66,6 @@ async def test_entities_initial_states_and_device_registry(hass: HomeAssistant) 
     assert _state(hass, _entity_id_by_key(hass, "sensor", "firmware_version")) == "1.2.3"
     assert _state(hass, _entity_id_by_key(hass, "sensor", "mac_address")) == "AA:BB:CC:DD:EE:FF"
     assert _state(hass, _entity_id_by_key(hass, "sensor", "main_temp")) == "225"
-    assert _state(hass, _entity_id_by_key(hass, "sensor", "target_temp")) == "250"
     assert _state(hass, _entity_id_by_key(hass, "sensor", "heat_intensity")) == "65"
     assert _state(hass, _entity_id_by_key(hass, "sensor", "rssi")) == "-58"
     assert _state(hass, _entity_id_by_key(hass, "sensor", "errors")) == "E01,E02"
@@ -102,12 +101,21 @@ async def test_entities_initial_states_and_device_registry(hass: HomeAssistant) 
         assert "state_class" not in state.attributes
 
     # Binary sensors
-    assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "power")) == "on"
-    assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "engaged")) == "on"
-    assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "paused")) == "off"
     assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "door")) == "off"
     assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "heating")) == "on"
     assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "low_temp_notification")) == "on"
+
+    # Duplicate read-only entities removed
+    for platform, dup_key in (
+        ("sensor", "target_temp"),
+        ("sensor", "probe_1_target"),
+        ("sensor", "probe_2_target"),
+        ("binary_sensor", "power"),
+        ("binary_sensor", "engaged"),
+        ("binary_sensor", "paused"),
+        ("binary_sensor", "high_temp_enabled"),
+    ):
+        assert registry.async_get_entity_id(platform, DOMAIN, f"{MOCK_THING_NAME}_{dup_key}") is None
 
     # Numbers & switches
     assert _state(hass, _entity_id_by_key(hass, "number", "target_temperature_control")) == "250"
