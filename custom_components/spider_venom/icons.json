@@ -40,5 +40,10 @@
       "paused_control": { "default": "mdi:pause-circle" },
       "high_temp_mode_control": { "default": "mdi:fire-alert" }
     }
+  },
+  "services": {
+    "set_target_temperature": {
+      "service": "mdi:thermometer"
+    }
   }
 }

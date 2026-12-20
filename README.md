@@ -59,12 +59,12 @@ data:
   temperature: 300
 ```
 
-If multiple Venoms are configured, include `thing_name`.
+If multiple Venoms are configured, pass `device_id` (or `thing_name` / `target`):
 
 ```yaml
 action: spider_venom.set_target_temperature
 data:
-  thing_name: your_thing_name
+  device_id: your_venom_device_id
   temperature: 300
 ```
 
