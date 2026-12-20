@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.util.ssl import get_default_context
 
 from .api import SpiderVenomApiError, SpiderVenomClient
 from .const import (
@@ -16,6 +17,9 @@ from .const import (
     CONF_IDENTITY_POOL_ID,
     CONF_REGION,
     CONF_THING_NAME,
+    DEFAULT_ENDPOINT,
+    DEFAULT_IDENTITY_POOL_ID,
+    DEFAULT_REGION,
     DOMAIN,
     MAX_TARGET_TEMPERATURE,
     MIN_TARGET_TEMPERATURE,
@@ -39,10 +43,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpiderVenomConfigEntry) 
     """Set up Spider Grills Venom from a config entry."""
     client = SpiderVenomClient(
         session=async_get_clientsession(hass),
-        endpoint=entry.data[CONF_ENDPOINT],
-        identity_pool_id=entry.data[CONF_IDENTITY_POOL_ID],
-        region=entry.data[CONF_REGION],
+        endpoint=entry.data.get(CONF_ENDPOINT, DEFAULT_ENDPOINT),
+        identity_pool_id=entry.data.get(CONF_IDENTITY_POOL_ID, DEFAULT_IDENTITY_POOL_ID),
+        region=entry.data.get(CONF_REGION, DEFAULT_REGION),
         thing_name=entry.data[CONF_THING_NAME],
+        ssl_context=get_default_context(),
     )
     coordinator = SpiderVenomDataUpdateCoordinator(hass, client, entry)
     await coordinator.async_config_entry_first_refresh()
