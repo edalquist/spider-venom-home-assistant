@@ -13,7 +13,7 @@ from homeassistant.components.number import (
 )
 from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import SpiderVenomApiError
@@ -36,7 +36,7 @@ class SpiderVenomNumberDescription(NumberEntityDescription):
 NUMBERS: tuple[SpiderVenomNumberDescription, ...] = (
     SpiderVenomNumberDescription(
         key="target_temperature_control",
-        name="Target temperature control",
+        translation_key="target_temperature_control",
         device_class=NumberDeviceClass.TEMPERATURE,
         native_min_value=MIN_TARGET_TEMPERATURE,
         native_max_value=MAX_TARGET_TEMPERATURE,
@@ -47,7 +47,7 @@ NUMBERS: tuple[SpiderVenomNumberDescription, ...] = (
     ),
     SpiderVenomNumberDescription(
         key="probe_1_target_temperature_control",
-        name="Probe 1 target temperature control",
+        translation_key="probe_1_target_temperature_control",
         device_class=NumberDeviceClass.TEMPERATURE,
         native_min_value=0,
         native_max_value=MAX_TARGET_TEMPERATURE,
@@ -58,7 +58,7 @@ NUMBERS: tuple[SpiderVenomNumberDescription, ...] = (
     ),
     SpiderVenomNumberDescription(
         key="probe_2_target_temperature_control",
-        name="Probe 2 target temperature control",
+        translation_key="probe_2_target_temperature_control",
         device_class=NumberDeviceClass.TEMPERATURE,
         native_min_value=0,
         native_max_value=MAX_TARGET_TEMPERATURE,
@@ -99,39 +99,64 @@ class SpiderVenomTargetTemperatureNumber(SpiderVenomEntity, NumberEntity):
         self.entity_description = description
 
     @property
-    def native_value(self) -> Any:
+    def native_value(self) -> float | None:
         """Return the current target temperature."""
         is_optimistic, optimistic_value = self.coordinator.get_optimistic_value(
             self.entity_description.reported_path
         )
-        if is_optimistic:
-            return optimistic_value
-        return value_at_path(
-            self.coordinator.reported,
-            self.entity_description.reported_path,
+        raw = (
+            optimistic_value
+            if is_optimistic
+            else value_at_path(
+                self.coordinator.reported,
+                self.entity_description.reported_path,
+            )
         )
+        if isinstance(raw, bool) or not isinstance(raw, int | float):
+            return None
+        return raw
+
+    @property
+    def native_min_value(self) -> float:
+        """Return the minimum target temperature."""
+        if self.entity_description.key == "target_temperature_control":
+            reported_min = value_at_path(self.coordinator.reported, ("heat", "t2", "min"))
+            if isinstance(reported_min, int | float) and not isinstance(reported_min, bool):
+                return float(reported_min)
+        return super().native_min_value
+
+    @property
+    def native_max_value(self) -> float:
+        """Return the maximum target temperature."""
+        if self.entity_description.key == "target_temperature_control":
+            reported_max = value_at_path(self.coordinator.reported, ("heat", "t2", "max"))
+            if isinstance(reported_max, int | float) and not isinstance(reported_max, bool):
+                return float(reported_max)
+        return super().native_max_value
 
     async def async_set_native_value(self, value: float) -> None:
         """Set the target temperature."""
         temperature = int(round(value))
-        minimum = self.entity_description.native_min_value
-        maximum = self.entity_description.native_max_value
+        minimum: float | None = self.native_min_value
+        maximum: float | None = self.native_max_value
+        label = self.name if isinstance(self.name, str) else self.entity_description.key
         if (minimum is not None and temperature < minimum) or (
             maximum is not None and temperature > maximum
         ):
-            raise HomeAssistantError(
-                f"{self.entity_description.name} must be between "
-                f"{minimum:g} and {maximum:g} F"
-            )
+            if minimum is not None and maximum is not None:
+                msg = f"{label} must be between {minimum:g} and {maximum:g}"
+            elif minimum is not None:
+                msg = f"{label} must be at least {minimum:g}"
+            else:
+                msg = f"{label} must be at most {maximum:g}"
+            raise ServiceValidationError(msg)
 
         try:
             await self.coordinator.client.async_update_desired(
                 self.entity_description.desired_fn(temperature)
             )
         except SpiderVenomApiError as err:
-            raise HomeAssistantError(
-                f"Unable to set {self.entity_description.name}: {err}"
-            ) from err
+            raise HomeAssistantError(f"Unable to set {label}: {err}") from err
 
         self.coordinator.set_optimistic_value(
             self.entity_description.reported_path,

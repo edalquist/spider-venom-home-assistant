@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.spider_venom.api import SpiderVenomApiError
+from custom_components.spider_venom.binary_sensor import BINARY_SENSORS
 from custom_components.spider_venom.const import (
     ATTR_TEMPERATURE,
     DEFAULT_SCAN_INTERVAL,
@@ -18,11 +21,12 @@ from custom_components.spider_venom.const import (
 )
 from custom_components.spider_venom.coordinator import SpiderVenomDataUpdateCoordinator
 from custom_components.spider_venom.number import NUMBERS
-from custom_components.spider_venom.sensor import _errors, _timestamp
+from custom_components.spider_venom.sensor import SENSORS, _errors, _latest_reported_timestamp, _timestamp
+from custom_components.spider_venom.switch import SWITCHES
 from homeassistant.components.number import NumberDeviceClass
 from homeassistant.const import CONF_SCAN_INTERVAL, EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
@@ -48,15 +52,15 @@ def test_number_descriptions_have_temperature_device_class() -> None:
     assert all(desc.device_class is NumberDeviceClass.TEMPERATURE for desc in NUMBERS)
 
 
-async def test_entities_initial_states_and_device_registry(hass: HomeAssistant) -> None:
-    """Verify all sensors, binary sensors, numbers, switches, and device info."""
+async def test_entities_initial_states_diagnostics_and_device_registry(hass: HomeAssistant) -> None:
+    """Verify sensors, binary sensors, numbers, switches, diagnostics, and device info."""
     hass.config.units = US_CUSTOMARY_SYSTEM
     entry = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id=MOCK_THING_NAME, title="Patio Venom")
     entry.add_to_hass(hass)
 
     with patch(
         "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
-        return_value=SAMPLE_SHADOW,
+        return_value=deepcopy(SAMPLE_SHADOW),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
@@ -64,7 +68,6 @@ async def test_entities_initial_states_and_device_registry(hass: HomeAssistant) 
     # Sensors
     assert _state(hass, _entity_id_by_key(hass, "sensor", "model")) == "Venom"
     assert _state(hass, _entity_id_by_key(hass, "sensor", "firmware_version")) == "1.2.3"
-    assert _state(hass, _entity_id_by_key(hass, "sensor", "mac_address")) == "AA:BB:CC:DD:EE:FF"
     assert _state(hass, _entity_id_by_key(hass, "sensor", "main_temp")) == "225"
     assert _state(hass, _entity_id_by_key(hass, "sensor", "heat_intensity")) == "65"
     assert _state(hass, _entity_id_by_key(hass, "sensor", "rssi")) == "-58"
@@ -74,6 +77,10 @@ async def test_entities_initial_states_and_device_registry(hass: HomeAssistant) 
     assert (
         _state(hass, _entity_id_by_key(hass, "sensor", "shadow_last_updated"))
         == "2023-11-14T22:15:23+00:00"
+    )
+    assert (
+        _state(hass, _entity_id_by_key(hass, "sensor", "last_reported"))
+        == "2023-11-14T22:15:10+00:00"
     )
 
     # Diagnostic entity categories
@@ -89,10 +96,19 @@ async def test_entities_initial_states_and_device_registry(hass: HomeAssistant) 
         "trigger_flag",
         "errors",
         "shadow_last_updated",
+        "last_reported",
     ):
-        reg_entry = registry.async_get(_entity_id_by_key(hass, "sensor", diag_key))
+        eid = _entity_id_by_key(hass, "sensor", diag_key)
+        reg_entry = registry.async_get(eid)
         assert reg_entry is not None
         assert reg_entry.entity_category is EntityCategory.DIAGNOSTIC
+
+    for disabled_key in ("mac_address", "bssid", "update_flag", "trigger_flag"):
+        eid = _entity_id_by_key(hass, "sensor", disabled_key)
+        reg_entry = registry.async_get(eid)
+        assert reg_entry is not None
+        assert reg_entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION
+        assert hass.states.get(eid) is None
 
     # Static limits should not have state_class
     for limit_key in ("target_min", "target_max", "high_temp_limit", "low_temp_limit"):
@@ -104,6 +120,11 @@ async def test_entities_initial_states_and_device_registry(hass: HomeAssistant) 
     assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "door")) == "off"
     assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "heating")) == "on"
     assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "low_temp_notification")) == "on"
+
+    # Diagnostic binary sensors
+    fahrenheit_reg = registry.async_get(_entity_id_by_key(hass, "binary_sensor", "fahrenheit_mode"))
+    assert fahrenheit_reg is not None
+    assert fahrenheit_reg.entity_category is EntityCategory.DIAGNOSTIC
 
     # Duplicate read-only entities removed
     for platform, dup_key in (
@@ -135,6 +156,25 @@ async def test_entities_initial_states_and_device_registry(hass: HomeAssistant) 
     assert (dr.CONNECTION_NETWORK_MAC, "aa:bb:cc:dd:ee:ff") in device.connections
 
 
+async def test_metric_unit_conversion_for_number_entities(hass: HomeAssistant) -> None:
+    """Metric users get temperature conversion on number controls."""
+    hass.config.units = METRIC_SYSTEM
+    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id=MOCK_THING_NAME)
+    entry.add_to_hass(hass)
+
+    with patch(
+        "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
+        return_value=deepcopy(SAMPLE_SHADOW),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    state = hass.states.get(_entity_id_by_key(hass, "number", "target_temperature_control"))
+    assert state is not None
+    assert state.attributes["unit_of_measurement"] == "°C"
+    assert float(state.state) == pytest.approx(121.1, abs=0.5)
+
+
 async def test_number_and_switch_controls(hass: HomeAssistant) -> None:
     """Verify number and switch service calls update desired shadow and optimistic state."""
     hass.config.units = US_CUSTOMARY_SYSTEM
@@ -144,7 +184,7 @@ async def test_number_and_switch_controls(hass: HomeAssistant) -> None:
     with (
         patch(
             "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
-            return_value=SAMPLE_SHADOW,
+            return_value=deepcopy(SAMPLE_SHADOW),
         ),
         patch(
             "custom_components.spider_venom.api.SpiderVenomClient.async_update_desired",
@@ -176,33 +216,24 @@ async def test_number_and_switch_controls(hass: HomeAssistant) -> None:
         assert _state(hass, probe1_entity) == "195"
 
         power_entity = _entity_id_by_key(hass, "switch", "power_control")
-        await hass.services.async_call(
-            "switch",
-            "turn_off",
-            {"entity_id": power_entity},
-            blocking=True,
-        )
+        await hass.services.async_call("switch", "turn_off", {"entity_id": power_entity}, blocking=True)
         mock_update.assert_any_call({"pwrOn": False})
         assert _state(hass, power_entity) == "off"
 
         paused_entity = _entity_id_by_key(hass, "switch", "paused_control")
-        await hass.services.async_call(
-            "switch",
-            "turn_on",
-            {"entity_id": paused_entity},
-            blocking=True,
-        )
+        await hass.services.async_call("switch", "turn_on", {"entity_id": paused_entity}, blocking=True)
         mock_update.assert_any_call({"paused": True})
         assert _state(hass, paused_entity) == "on"
 
 
 async def test_optimistic_reconciliation_service_external_and_expiry(hass: HomeAssistant) -> None:
-    """Verify optimistic state via service, external overwrite clearing, expiry, and unload."""
+    """Verify optimistic state syncs with service, clears on external change, and expires via timer."""
     hass.config.units = US_CUSTOMARY_SYSTEM
-    shadow = deepcopy(SAMPLE_SHADOW)
     entry = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id=MOCK_THING_NAME)
     entry.add_to_hass(hass)
 
+    shadow = deepcopy(SAMPLE_SHADOW)
+    shadow["state"]["reported"]["pwrOn"] = 1
     with (
         patch(
             "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
@@ -249,6 +280,7 @@ async def test_optimistic_reconciliation_service_external_and_expiry(hass: HomeA
         await hass.services.async_call("switch", "turn_off", {"entity_id": power_entity}, blocking=True)
         assert coordinator._optimistic
         assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
         assert not coordinator._optimistic
 
 
@@ -260,18 +292,55 @@ async def test_number_entity_rejects_out_of_range_directly(hass: HomeAssistant) 
 
     with patch(
         "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
-        return_value=SAMPLE_SHADOW,
+        return_value=deepcopy(SAMPLE_SHADOW),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
     target_entity = _entity_id_by_key(hass, "number", "target_temperature_control")
-    component = hass.data["entity_components"]["number"]
-    entity = component.get_entity(target_entity)
+    entity = hass.data["entity_components"]["number"].get_entity(target_entity)
     assert entity is not None
 
-    with pytest.raises(HomeAssistantError):
+    with pytest.raises(ServiceValidationError):
         await entity.async_set_native_value(100)
+
+
+async def test_number_entity_uses_dynamic_pit_bounds_from_shadow(hass: HomeAssistant) -> None:
+    """Verify pit target temperature honors dynamic heat.t2.min/max from reported state."""
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id=MOCK_THING_NAME)
+    entry.add_to_hass(hass)
+
+    high_temp_shadow = deepcopy(SAMPLE_SHADOW)
+    high_temp_shadow["state"]["reported"]["heat"]["t2"]["max"] = 650
+
+    with (
+        patch(
+            "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
+            return_value=high_temp_shadow,
+        ),
+        patch(
+            "custom_components.spider_venom.api.SpiderVenomClient.async_update_desired",
+            new_callable=AsyncMock,
+            return_value={},
+        ) as mock_update,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        target_entity = _entity_id_by_key(hass, "number", "target_temperature_control")
+        await hass.services.async_call(
+            "number",
+            "set_value",
+            {"entity_id": target_entity, "value": 600},
+            blocking=True,
+        )
+        mock_update.assert_called_once_with({"heat": {"t2": {"trgt": 600}}})
+
+        entity = hass.data["entity_components"]["number"].get_entity(target_entity)
+        assert entity is not None
+        with pytest.raises(ServiceValidationError):
+            await entity.async_set_native_value(700)
 
 
 async def test_coordinator_null_state_and_interval_guard(hass: HomeAssistant) -> None:
@@ -306,6 +375,51 @@ def test_sensor_helper_functions() -> None:
     assert _errors({}) is None
     long_errors = _errors({"errors": [f"ERR{i:03d}" for i in range(100)]})
     assert long_errors is not None and len(long_errors) == 255
+
+    assert _latest_reported_timestamp({}) is None
+    assert _latest_reported_timestamp({"metadata": None}) is None
+    assert _latest_reported_timestamp({"metadata": {"reported": {}}}) is None
+    assert _latest_reported_timestamp({"metadata": {"reported": {"a": {"timestamp": True}}}}) is None
+    assert _latest_reported_timestamp({"metadata": {"reported": {"a": {"timestamp": 1e20}}}}) is None
+    assert _latest_reported_timestamp(
+        {"metadata": {"reported": {"a": {"timestamp": 1700000100}, "b": {"c": {"timestamp": 1700000200}}}}}
+    ) == datetime.fromtimestamp(1700000200, UTC)
+    assert _latest_reported_timestamp(
+        {
+            "metadata": {
+                "reported": {
+                    "a": {"timestamp": 1700000100},
+                    "errors": [{"timestamp": 1700000300}],
+                }
+            }
+        }
+    ) == datetime.fromtimestamp(1700000300, UTC)
+
+
+def test_entity_translation_keys_present_in_translations() -> None:
+    """Verify every entity description defines translation_key present in strings and en.json."""
+    strings = json.loads(Path("custom_components/spider_venom/strings.json").read_text(encoding="utf-8"))
+    en = json.loads(Path("custom_components/spider_venom/translations/en.json").read_text(encoding="utf-8"))
+
+    for platform, descriptions in (
+        ("sensor", SENSORS),
+        ("binary_sensor", BINARY_SENSORS),
+        ("number", NUMBERS),
+        ("switch", SWITCHES),
+    ):
+        for desc in descriptions:
+            assert desc.translation_key == desc.key
+            assert desc.key in strings["entity"][platform]
+            assert desc.key in en["entity"][platform]
+            assert strings["entity"][platform][desc.key]["name"] == en["entity"][platform][desc.key]["name"]
+
+    assert en["entity"]["sensor"]["main_temp"]["name"] == "Pit temperature"
+    assert en["entity"]["sensor"]["heat_intensity"]["name"] == "Fan speed"
+    assert en["entity"]["binary_sensor"]["door"]["name"] == "Lid"
+    assert en["entity"]["number"]["target_temperature_control"]["name"] == "Pit target temperature"
+    assert en["entity"]["switch"]["power_control"]["name"] == "Power"
+    assert en["entity"]["switch"]["paused_control"]["name"] == "Pause"
+    assert en["entity"]["switch"]["engaged_control"]["name"] == "Temperature control"
 
 
 async def test_switch_and_number_api_error_skips_optimistic(hass: HomeAssistant) -> None:
@@ -391,3 +505,28 @@ async def test_entities_handle_empty_shadow_safely(hass: HomeAssistant) -> None:
     assert _state(hass, _entity_id_by_key(hass, "binary_sensor", "door")) == "unknown"
     assert _state(hass, _entity_id_by_key(hass, "number", "target_temperature_control")) == "unknown"
     assert _state(hass, _entity_id_by_key(hass, "switch", "power_control")) == "unknown"
+
+
+async def test_numeric_entities_ignore_booleans_and_non_numeric_values(hass: HomeAssistant) -> None:
+    """Verify numeric sensors and numbers return unknown on booleans or strings instead of raising."""
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id=MOCK_THING_NAME)
+    entry.add_to_hass(hass)
+
+    bad_shadow = deepcopy(SAMPLE_SHADOW)
+    bad_shadow["state"]["reported"]["mainTemp"] = "err"
+    bad_shadow["state"]["reported"]["RSSI"] = True
+    bad_shadow["state"]["reported"]["heat"]["t2"]["trgt"] = False
+    bad_shadow["state"]["reported"]["probes"]["p1"]["temp"] = None
+
+    with patch(
+        "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
+        return_value=bad_shadow,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert _state(hass, _entity_id_by_key(hass, "sensor", "main_temp")) == "unknown"
+    assert _state(hass, _entity_id_by_key(hass, "sensor", "rssi")) == "unknown"
+    assert _state(hass, _entity_id_by_key(hass, "number", "target_temperature_control")) == "unknown"
+    assert _state(hass, _entity_id_by_key(hass, "sensor", "probe_1_temp")) == "unknown"
