@@ -10,7 +10,7 @@
           "scan_interval": "Scan interval"
         },
         "data_description": {
-          "scan_interval": "Polling interval in seconds."
+          "scan_interval": "Fallback polling interval in seconds. Live updates are delivered via MQTT push."
         }
       },
       "select_device": {
@@ -39,7 +39,7 @@
           "scan_interval": "Scan interval"
         },
         "data_description": {
-          "scan_interval": "Polling interval in seconds."
+          "scan_interval": "Fallback polling interval in seconds. Live updates are delivered via MQTT push."
         }
       }
     }

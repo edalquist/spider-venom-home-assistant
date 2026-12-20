@@ -23,6 +23,7 @@ from custom_components.spider_venom.const import (
     DOMAIN,
     SERVICE_SET_TARGET_TEMPERATURE,
 )
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
@@ -36,12 +37,12 @@ from .conftest import MOCK_ENTRY_DATA, MOCK_THING_NAME, SAMPLE_SHADOW, make_shad
 
 
 def test_manifest_metadata() -> None:
-    """Verify manifest.json has integration_type=device, cloud_polling, and pinned paho-mqtt."""
+    """Verify manifest.json has integration_type=device, cloud_push, and pinned paho-mqtt."""
     manifest = json.loads(
         Path("custom_components/spider_venom/manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["integration_type"] == "device"
-    assert manifest["iot_class"] == "cloud_polling"
+    assert manifest["iot_class"] == "cloud_push"
     assert "paho-mqtt>=2.1.0,<3.0.0" in manifest["requirements"]
 
 
@@ -68,6 +69,28 @@ def test_services_yaml_schema() -> None:
         target = service_def.get("target")
         if isinstance(target, dict):
             assert "device" not in target
+
+
+async def test_setup_raises_config_entry_not_ready_when_push_connect_fails(hass: HomeAssistant) -> None:
+    """Verify failed initial MQTT push connect puts entry into SETUP_RETRY and cleans up."""
+    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id=MOCK_THING_NAME)
+    entry.add_to_hass(hass)
+
+    with (
+        patch(
+            "custom_components.spider_venom.api.SpiderVenomClient.async_start",
+            side_effect=SpiderVenomApiError("MQTT refused"),
+        ),
+        patch(
+            "custom_components.spider_venom.api.SpiderVenomClient.async_stop",
+            new_callable=AsyncMock,
+        ) as mock_stop,
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state.name == "SETUP_RETRY"
+    mock_stop.assert_called_once()
 
 
 async def test_setup_falls_back_to_default_aws_settings(hass: HomeAssistant) -> None:
@@ -320,6 +343,74 @@ async def test_set_target_temperature_service_device_and_entity_targets(hass: Ho
                 target={"device_id": device1.id},
                 blocking=True,
             )
+
+
+async def test_setup_stops_push_when_first_refresh_fails_and_on_ha_stop(hass: HomeAssistant) -> None:
+    """Verify async_stop_push runs when first refresh fails and when EVENT_HOMEASSISTANT_STOP fires."""
+    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id=MOCK_THING_NAME)
+    entry.add_to_hass(hass)
+
+    with (
+        patch(
+            "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
+            side_effect=SpiderVenomApiError("initial poll timeout"),
+        ),
+        patch(
+            "custom_components.spider_venom.coordinator.SpiderVenomDataUpdateCoordinator.async_stop_push",
+            new_callable=AsyncMock,
+        ) as mock_stop_push,
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state.name == "SETUP_RETRY"
+    mock_stop_push.assert_awaited_once()
+
+    entry2 = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id="venom-ha-stop")
+    entry2.add_to_hass(hass)
+    with (
+        patch(
+            "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
+            return_value=SAMPLE_SHADOW,
+        ),
+        patch(
+            "custom_components.spider_venom.coordinator.SpiderVenomDataUpdateCoordinator.async_stop_push",
+            new_callable=AsyncMock,
+        ) as mock_stop_push2,
+    ):
+        assert await hass.config_entries.async_setup(entry2.entry_id)
+        await hass.async_block_till_done()
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await hass.async_block_till_done()
+
+    mock_stop_push2.assert_awaited_once()
+
+
+async def test_setup_stops_push_when_platform_forward_fails(hass: HomeAssistant) -> None:
+    """Verify async_stop_push runs when async_forward_entry_setups raises."""
+    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_ENTRY_DATA, unique_id="venom-forward-fail")
+    entry.add_to_hass(hass)
+
+    with (
+        patch(
+            "custom_components.spider_venom.api.SpiderVenomClient.async_get_shadow",
+            return_value=SAMPLE_SHADOW,
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            side_effect=RuntimeError("platform load failed"),
+        ),
+        patch(
+            "custom_components.spider_venom.coordinator.SpiderVenomDataUpdateCoordinator.async_stop_push",
+            new_callable=AsyncMock,
+        ) as mock_stop_push,
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state.name == "SETUP_ERROR"
+    mock_stop_push.assert_awaited_once()
 
 
 async def test_service_rounds_float_supports_area_target_and_has_translations(
