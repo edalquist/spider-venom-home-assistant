@@ -14,6 +14,9 @@ from custom_components.spider_venom.const import (
     CONF_IDENTITY_POOL_ID,
     CONF_REGION,
     CONF_THING_NAME,
+    DEFAULT_ENDPOINT,
+    DEFAULT_IDENTITY_POOL_ID,
+    DEFAULT_REGION,
     DOMAIN,
 )
 from homeassistant import config_entries
@@ -80,11 +83,33 @@ async def test_user_flow_creates_entry_without_storing_credentials(hass: HomeAss
     assert CONF_PASSWORD not in result3["data"]
 
 
-async def test_account_step_connection_error_and_no_devices(hass: HomeAssistant) -> None:
-    """Verify login connection error and empty device list show form errors."""
+async def test_account_step_errors_and_suggested_values(hass: HomeAssistant) -> None:
+    """Verify auth error, connection error, no devices, and suggested value preservation."""
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": config_entries.SOURCE_USER}
     )
+
+    with patch(
+        "custom_components.spider_venom.config_flow.SpiderGrillsAccountClient.async_login",
+        side_effect=SpiderVenomApiError("Spider Grills API returned HTTP 401", status=401),
+    ):
+        auth_err = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "wrong", CONF_SCAN_INTERVAL: 60},
+        )
+    assert auth_err["type"] is FlowResultType.FORM
+    assert auth_err["errors"] == {"base": "invalid_auth"}
+
+    assert auth_err["data_schema"] is not None
+    schema_dict = auth_err["data_schema"].schema
+    suggested = {
+        key.schema: key.description.get("suggested_value")
+        for key in schema_dict
+        if hasattr(key, "description") and key.description
+    }
+    assert suggested.get(CONF_EMAIL) == "user@example.com"
+    assert suggested.get(CONF_SCAN_INTERVAL) == 60
+    assert CONF_PASSWORD not in suggested
 
     with patch(
         "custom_components.spider_venom.config_flow.SpiderGrillsAccountClient.async_login",
@@ -113,6 +138,56 @@ async def test_account_step_connection_error_and_no_devices(hass: HomeAssistant)
         )
     assert no_dev_result["type"] is FlowResultType.FORM
     assert no_dev_result["errors"] == {"base": "no_devices"}
+
+
+async def test_duplicate_device_aborts_before_test_connection(hass: HomeAssistant) -> None:
+    """Duplicate thing_name aborts with already_configured without testing shadow."""
+    existing = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="venom-dup",
+        data={
+            CONF_ENDPOINT: DEFAULT_ENDPOINT,
+            CONF_IDENTITY_POOL_ID: DEFAULT_IDENTITY_POOL_ID,
+            CONF_REGION: DEFAULT_REGION,
+            CONF_THING_NAME: "venom-dup",
+            CONF_SCAN_INTERVAL: 30,
+        },
+    )
+    existing.add_to_hass(hass)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+
+    with (
+        patch(
+            "custom_components.spider_venom.config_flow.SpiderGrillsAccountClient.async_login",
+            return_value="tok",
+        ),
+        patch(
+            "custom_components.spider_venom.config_flow.SpiderGrillsAccountClient.async_get_devices",
+            return_value=[{"thingName": "venom-dup", "deviceName": "Grill"}],
+        ),
+    ):
+        step2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "pw", CONF_SCAN_INTERVAL: 30},
+        )
+
+    assert step2["type"] is FlowResultType.FORM
+    assert step2["step_id"] == "select_device"
+
+    with patch(
+        "custom_components.spider_venom.config_flow.SpiderVenomClient.async_test_connection",
+    ) as mock_test:
+        aborted = await hass.config_entries.flow.async_configure(
+            step2["flow_id"],
+            {CONF_THING_NAME: "venom-dup"},
+        )
+
+    assert aborted["type"] is FlowResultType.ABORT
+    assert aborted["reason"] == "already_configured"
+    mock_test.assert_not_called()
 
 
 async def test_select_device_shadow_validation_error(hass: HomeAssistant) -> None:
@@ -189,3 +264,64 @@ def test_device_helpers() -> None:
     assert _device_label({"name": "Kettle"}, "t1") == "Kettle (t1)"
     assert _device_label({"model": "Venom"}, "t1") == "Venom (t1)"
     assert _device_label({}, "t1") == "t1"
+
+
+async def test_config_flow_unexpected_errors_and_get_devices_failure(hass: HomeAssistant) -> None:
+    """Verify unexpected exceptions produce unknown error and device fetch failure produces cannot_connect."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+
+    with patch(
+        "custom_components.spider_venom.config_flow.SpiderGrillsAccountClient.async_login",
+        side_effect=RuntimeError("boom"),
+    ):
+        unknown_account = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "pw", CONF_SCAN_INTERVAL: 30},
+        )
+    assert unknown_account["type"] is FlowResultType.FORM
+    assert unknown_account["errors"] == {"base": "unknown"}
+
+    with (
+        patch(
+            "custom_components.spider_venom.config_flow.SpiderGrillsAccountClient.async_login",
+            return_value="tok",
+        ),
+        patch(
+            "custom_components.spider_venom.config_flow.SpiderGrillsAccountClient.async_get_devices",
+            side_effect=SpiderVenomApiError("device list down"),
+        ),
+    ):
+        dev_err = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "pw", CONF_SCAN_INTERVAL: 30},
+        )
+    assert dev_err["type"] is FlowResultType.FORM
+    assert dev_err["errors"] == {"base": "cannot_connect"}
+
+    with (
+        patch(
+            "custom_components.spider_venom.config_flow.SpiderGrillsAccountClient.async_login",
+            return_value="tok",
+        ),
+        patch(
+            "custom_components.spider_venom.config_flow.SpiderGrillsAccountClient.async_get_devices",
+            return_value=[{"thingName": "venom-abc"}],
+        ),
+    ):
+        step2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_EMAIL: "user@example.com", CONF_PASSWORD: "pw", CONF_SCAN_INTERVAL: 30},
+        )
+
+    with patch(
+        "custom_components.spider_venom.config_flow.SpiderVenomClient.async_test_connection",
+        side_effect=RuntimeError("unexpected validation error"),
+    ):
+        unknown_select = await hass.config_entries.flow.async_configure(
+            step2["flow_id"],
+            {CONF_THING_NAME: "venom-abc"},
+        )
+    assert unknown_select["type"] is FlowResultType.FORM
+    assert unknown_select["errors"] == {"base": "unknown"}
